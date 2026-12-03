@@ -1,8 +1,9 @@
+type Waiter = [PromiseWithResolvers<void>, AbortSignal];
 
 
 export abstract class RWLockBase {
-    protected readers: [PromiseWithResolvers<void>, AbortSignal][] = [];
-    protected writers: [PromiseWithResolvers<void>, AbortSignal][] = [];
+    protected readers = new Set<Waiter>();
+    protected writers = new Set<Waiter>();
     protected reading = 0;
     protected writing = false;
 
@@ -20,11 +21,15 @@ export abstract class RWLockBase {
         signal?.throwIfAborted();
         using dk = new DisposableStack();
         const pwr = Promise.withResolvers<void>();
+        const reader: Waiter = [pwr, signal ?? new AbortController().signal];
         signal?.addEventListener('abort', dk.adopt(
-            () => pwr.reject(signal.reason),
+            () => {
+                this.readers.delete(reader);
+                pwr.reject(signal.reason);
+            },
             listener => signal.removeEventListener('abort', listener),
         ));
-        this.readers.push([pwr, signal ?? new AbortController().signal]);
+        this.readers.add(reader);
         this.flush();
         await pwr.promise;
     }
@@ -40,14 +45,16 @@ export abstract class RWLockBase {
         signal?.throwIfAborted();
         using dk = new DisposableStack();
         const pwr = Promise.withResolvers<void>();
+        const writer: Waiter = [pwr, signal ?? new AbortController().signal];
         signal?.addEventListener('abort', dk.adopt(
             () => {
+                this.writers.delete(writer);
                 pwr.reject(signal.reason);
                 this.flush();
             },
             listener => signal.removeEventListener('abort', listener),
         ));
-        this.writers.push([pwr, signal ?? new AbortController().signal]);
+        this.writers.add(writer);
         this.flush();
         await pwr.promise;
     }
@@ -101,10 +108,12 @@ export abstract class RWLockBase {
     }
 
     public abort(e: unknown): void {
-        for (const [pwr] of this.readers) pwr.reject(e);
-        for (const [pwr] of this.writers) pwr.reject(e);
-        this.readers = [];
-        this.writers = [];
+        const readers = this.readers;
+        const writers = this.writers;
+        this.readers = new Set();
+        this.writers = new Set();
+        for (const [pwr] of readers) pwr.reject(e);
+        for (const [pwr] of writers) pwr.reject(e);
     }
 
     /**
@@ -118,6 +127,33 @@ export abstract class RWLockBase {
     }
 
     protected abstract flush(): void;
+
+    protected grantReaders(): void {
+        for (const reader of this.readers) {
+            const [pwr, signal] = reader;
+            this.readers.delete(reader);
+            if (signal.aborted) continue;
+            this.reading++;
+            pwr.resolve();
+        }
+    }
+
+    protected grantWriter(writer = this.peekWriter()): void {
+        if (writer === null) return;
+        const [pwr] = writer;
+        this.writers.delete(writer);
+        this.writing = true;
+        pwr.resolve();
+    }
+
+    protected peekWriter(): Waiter | null {
+        for (const writer of this.writers) {
+            const [, signal] = writer;
+            if (!signal.aborted) return writer;
+            this.writers.delete(writer);
+        }
+        return null;
+    }
 
     public async acquireReadRaii(signal?: AbortSignal): Promise<Disposable> {
         await this.acquireRead(signal);

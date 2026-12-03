@@ -1,40 +1,53 @@
 import { Mutex } from './mutex.ts';
 
 
+type Listener = [PromiseWithResolvers<void>, AbortSignal];
+
+
 export class ConditionVariable {
-	protected listeners: [PromiseWithResolvers<void>, AbortSignal][] = [];
-	public mutex = new Mutex.Void();
+    protected listeners = new Set<Listener>();
+    public mutex = new Mutex.Void();
 
-	public async wait(signal?: AbortSignal): Promise<void> {
-		signal?.throwIfAborted();
-		using dk = new DisposableStack();
-		this.mutex.release();
-		const pwr = Promise.withResolvers<void>();
-		signal?.addEventListener('abort', dk.adopt(
-			() => pwr.reject(signal.reason),
-			listener => signal.removeEventListener('abort', listener),
-		));
-		this.listeners.push([pwr, signal ?? new AbortController().signal]);
-		await pwr.promise;
-		await this.mutex.acquire(signal);
-	}
+    public async wait(signal?: AbortSignal): Promise<void> {
+        signal?.throwIfAborted();
+        using dk = new DisposableStack();
+        this.mutex.release();
+        const pwr = Promise.withResolvers<void>();
+        const listener: Listener = [pwr, signal ?? new AbortController().signal];
+        signal?.addEventListener('abort', dk.adopt(
+            () => {
+                this.listeners.delete(listener);
+                pwr.reject(signal.reason);
+            },
+            listener => signal.removeEventListener('abort', listener),
+        ));
+        this.listeners.add(listener);
+        await pwr.promise;
+        await this.mutex.acquire(signal);
+    }
 
-	public signal(): void {
-		this.listeners = this.listeners.filter(([pwr, signal]) => !signal.aborted);
-		if (this.listeners.length) {
-			const [pwr] = this.listeners.shift()!;
-			pwr.resolve();
-		}
-	}
+    public signal(): void {
+        for (const listener of this.listeners) {
+            const [pwr, signal] = listener;
+            this.listeners.delete(listener);
+            if (signal.aborted) continue;
+            pwr.resolve();
+            return;
+        }
+    }
 
-	public broadcast(): void {
-		for (const [pwr] of this.listeners) pwr.resolve();
-		this.listeners = [];
-	}
+    public broadcast(): void {
+        for (const listener of this.listeners) {
+            const [pwr, signal] = listener;
+            this.listeners.delete(listener);
+            if (!signal.aborted) pwr.resolve();
+        }
+    }
 
-	public abort(e: unknown): void {
-		this.mutex.abort(e);
-		for (const [pwr] of this.listeners) pwr.reject(e);
-		this.listeners = [];
-	}
+    public abort(e: unknown): void {
+        this.mutex.abort(e);
+        const listeners = this.listeners;
+        this.listeners = new Set();
+        for (const [pwr] of listeners) pwr.reject(e);
+    }
 }

@@ -6,17 +6,9 @@ import { RWLockBase } from './rwlock-base.ts';
  */
 export class RWLock extends RWLockBase {
     protected flush(): void {
-        this.readers = this.readers.filter(([pwr, signal]) => !signal.aborted);
-        this.writers = this.writers.filter(([pwr, signal]) => !signal.aborted);
-        if (!this.writing && this.readers.length) {
-            this.reading += this.readers.length;
-            for (const [pwr] of this.readers) pwr.resolve();
-            this.readers = [];
-        } else if (!this.reading && !this.writing && this.writers.length) {
-            this.writing = true;
-            const [pwr] = this.writers.shift()!;
-            pwr.resolve();
-        }
+        if (this.writing) return;
+        this.grantReaders();
+        if (!this.reading) this.grantWriter();
     }
 
     public override acquireReadSync(): void {

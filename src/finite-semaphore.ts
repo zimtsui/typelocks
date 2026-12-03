@@ -1,8 +1,10 @@
+type Consumer<T> = [PromiseWithResolvers<T>, AbortSignal];
+type Producer<T> = [PromiseWithResolvers<void>, AbortSignal, T];
 
 
 export class FiniteSemaphore<T> implements AsyncIterableIterator<T, never, void> {
-    protected consumers: [PromiseWithResolvers<T>, AbortSignal][] = [];
-    protected producers: [PromiseWithResolvers<void>, AbortSignal, T][] = [];
+    protected consumers = new Set<Consumer<T>>();
+    protected producers = new Set<Producer<T>>();
     protected products: T[] = [];
 
     public constructor(protected capacity: number) {
@@ -14,22 +16,32 @@ export class FiniteSemaphore<T> implements AsyncIterableIterator<T, never, void>
     }
 
     protected flush(): void {
-        this.consumers = this.consumers.filter(([pwr, signal]) => !signal.aborted);
-        this.producers = this.producers.filter(([pwr, signal]) => !signal.aborted);
-        while (this.products.length && this.consumers.length) {
-            const [pwr] = this.consumers.shift()!;
-            pwr.resolve(this.products.shift()!);
+        const consumers = this.consumers.values();
+        while (this.products.length) {
+            const consumer = this.peekConsumer(consumers);
+            if (consumer === null) break;
+            this.grantConsumer(consumer, this.products.shift()!);
         }
-        while (this.consumers.length && this.producers.length) {
-            const [pwrProducer, signalProducer, x] = this.producers.shift()!;
-            const [pwrConsumer] = this.consumers.shift()!;
-            pwrProducer.resolve();
-            pwrConsumer.resolve(x);
+        for (const producer of this.producers) {
+            if (!this.consumers.size) break;
+            const [, signal] = producer;
+            if (signal.aborted) {
+                this.producers.delete(producer);
+                continue;
+            }
+            const consumer = this.peekConsumer(consumers);
+            if (consumer === null) break;
+            const [pwr] = consumer;
+            this.consumers.delete(consumer);
+            const x = this.grantProducer(producer);
+            pwr.resolve(x);
         }
-        while (this.products.length < this.capacity && this.producers.length) {
-            const [pwr, signal, x] = this.producers.shift()!;
-            this.products.push(x);
-            pwr.resolve();
+        const producers = this.producers.values();
+        while (this.products.length < this.capacity) {
+            const producer = this.peekProducer(producers);
+            if (producer === null) break;
+            this.products.push(producer[2]);
+            this.grantProducer(producer);
         }
     }
 
@@ -37,11 +49,15 @@ export class FiniteSemaphore<T> implements AsyncIterableIterator<T, never, void>
         signal?.throwIfAborted();
         using dk = new DisposableStack();
         const pwr = Promise.withResolvers<T>();
+        const consumer: Consumer<T> = [pwr, signal ?? new AbortController().signal];
         signal?.addEventListener('abort', dk.adopt(
-            () => pwr.reject(signal.reason),
+            () => {
+                this.consumers.delete(consumer);
+                pwr.reject(signal.reason);
+            },
             listener => signal.removeEventListener('abort', listener),
         ));
-        this.consumers.push([pwr, signal ?? new AbortController().signal]);
+        this.consumers.add(consumer);
         this.flush();
         return await pwr.promise;
     }
@@ -55,22 +71,25 @@ export class FiniteSemaphore<T> implements AsyncIterableIterator<T, never, void>
             const x = this.products.shift()!;
             this.flush();
             return x;
-        } else if (this.producers.length) {
-            const [pwr, signal, x] = this.producers.shift()!;
-            pwr.resolve();
-            return x;
-        } else throw new RangeError();
+        }
+        const producer = this.peekProducer();
+        if (producer === null) throw new RangeError();
+        return this.grantProducer(producer);
     }
 
     public async increase(x: T, signal?: AbortSignal): Promise<void> {
         signal?.throwIfAborted();
         using dk = new DisposableStack();
         const pwr = Promise.withResolvers<void>();
+        const producer: Producer<T> = [pwr, signal ?? new AbortController().signal, x];
         signal?.addEventListener('abort', dk.adopt(
-            () => pwr.reject(signal.reason),
+            () => {
+                this.producers.delete(producer);
+                pwr.reject(signal.reason);
+            },
             listener => signal.removeEventListener('abort', listener),
         ));
-        this.producers.push([pwr, signal ?? new AbortController().signal, x]);
+        this.producers.add(producer);
         this.flush();
         await pwr.promise;
     }
@@ -83,10 +102,11 @@ export class FiniteSemaphore<T> implements AsyncIterableIterator<T, never, void>
         if (this.products.length < this.capacity) {
             this.products.push(x);
             this.flush();
-        } else if (this.consumers.length) {
-            const [pwr, signal] = this.consumers.shift()!;
-            pwr.resolve(x);
-        } else throw new RangeError();
+            return;
+        }
+        const consumer = this.peekConsumer();
+        if (consumer === null) throw new RangeError();
+        this.grantConsumer(consumer, x);
     }
 
     public async next(): Promise<IteratorYieldResult<T>> {
@@ -99,13 +119,43 @@ export class FiniteSemaphore<T> implements AsyncIterableIterator<T, never, void>
     public abort(e: unknown): void {
         for (const [pwr] of this.consumers) pwr.reject(e);
         for (const [pwr] of this.producers) pwr.reject(e);
-        this.consumers = [];
-        this.producers = [];
-        this.products = this.products.slice(0, this.capacity);
+        this.consumers.clear();
+        this.producers.clear();
     }
 
     public [Symbol.asyncIterator]() {
         return this;
+    }
+
+    private peekConsumer(consumers: Iterable<Consumer<T>> = this.consumers): Consumer<T> | null {
+        for (const consumer of consumers) {
+            const [, signal] = consumer;
+            if (!signal.aborted) return consumer;
+            this.consumers.delete(consumer);
+        }
+        return null;
+    }
+
+    private grantConsumer(consumer: Consumer<T>, x: T): void {
+        const [pwr] = consumer;
+        this.consumers.delete(consumer);
+        pwr.resolve(x);
+    }
+
+    private peekProducer(producers: Iterable<Producer<T>> = this.producers): Producer<T> | null {
+        for (const producer of producers) {
+            const [, signal] = producer;
+            if (!signal.aborted) return producer;
+            this.producers.delete(producer);
+        }
+        return null;
+    }
+
+    private grantProducer(producer: Producer<T>): T {
+        const [pwr, , x] = producer;
+        this.producers.delete(producer);
+        pwr.resolve();
+        return x;
     }
 }
 
